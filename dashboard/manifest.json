@@ -1,0 +1,9 @@
+{
+  "name": "desktop-kit",
+  "label": "Desktop Kit",
+  "description": "Backend of the usage limits page",
+  "version": "1.0.0",
+  "icon": "Gauge",
+  "tab": { "hidden": true },
+  "api": "plugin_api.py"
+}
