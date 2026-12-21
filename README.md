@@ -22,7 +22,7 @@ hermes plugins install IrumiDesu7/hermes-desktop-kit --enable
 
 - **Settle a chat:** hover over it and click the check mark. **Undo** shows for 5 seconds.
 - **Settle old chats automatically:** open **Settled** and tick **Auto-settle after 7 days**. It is off at first. Pinned chats are skipped.
-- **Agent tabs:** right-click a tab for the agent's menu. Double-click it to open the agent's permanent chat.
+- **Agent tabs:** right-click a tab for the agent's menu. Double-click it to open the agent's permanent chat. **New chat** and Cmd+N start a chat with the selected agent.
 - **Turn one feature off:** press Cmd+K and type "Desktop Kit".
 
 ## Before you turn off Settle or remove the plugin

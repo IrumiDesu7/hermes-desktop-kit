@@ -141,7 +141,7 @@ const agentTabs = (() => {
       let other = false
       try {
         const [connection, profile] = JSON.parse(row.dataset.sessionKey)
-        other = Boolean(owner) && ((connection || 'local') !== owner[0] || profile !== owner[1])
+        other = Boolean(owner) && ((connection || 'local') !== (owner[0] || 'local') || profile !== owner[1])
       } catch {
         other = false
       }
@@ -209,6 +209,31 @@ const agentTabs = (() => {
     event.preventDefault()
     event.stopImmediatePropagation()
     forward(selected, '.portal-agent-new', 'click', event)
+  }
+
+  // Cmd+N follows the chat on screen too. The app sees the key before a plugin can, so let it act and
+  // then ask for the right agent: a newer request replaces the older one, so only one chat opens.
+  function redirectShortcut(event) {
+    if (event.key?.toLowerCase() !== 'n' || event.shiftKey || event.altKey || event.repeat) return
+    const isMac = navigator.platform.startsWith('Mac')
+    if (isMac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) return
+    const name = selected
+    const group = groupOf(name)
+    const owner = owners.get(name)
+    if (!owner || !group || group.getAttribute('aria-current') === 'true' || !newChatUsesDefaultKey()) return
+    const [connectionId, profile] = owner
+    setTimeout(() => {
+      if (event.defaultPrevented) void host.newChat(connectionId ? { connectionId, profile } : profile)
+    })
+  }
+
+  function newChatUsesDefaultKey() {
+    try {
+      const custom = JSON.parse(localStorage.getItem('hermes.desktop.keybinds') || '{}')['session.new']
+      return !custom || custom.includes('mod+n')
+    } catch {
+      return true
+    }
   }
 
   const onInput = event => {
@@ -307,11 +332,12 @@ const agentTabs = (() => {
         area: SIDEBAR_PROFILE_GROUP_HEADER_AREA,
         data: {
           render: ({ connectionId, profile }) =>
-            jsx('span', { hidden: true, 'data-agent-owner': JSON.stringify([connectionId || 'local', profile]) })
+            jsx('span', { hidden: true, 'data-agent-owner': JSON.stringify([connectionId, profile]) })
         }
       })
 
       window.addEventListener('click', redirectNewChat, true)
+      window.addEventListener('keydown', redirectShortcut, true)
       window.addEventListener('input', onInput, true)
       const stopFocus = host.state.focusedStoredSessionId.listen(schedule)
       const timer = setInterval(attach, 1000)
@@ -323,6 +349,7 @@ const agentTabs = (() => {
         observer.disconnect()
         cancelAnimationFrame(frame)
         window.removeEventListener('click', redirectNewChat, true)
+        window.removeEventListener('keydown', redirectShortcut, true)
         window.removeEventListener('input', onInput, true)
         sidebar?.querySelectorAll('[data-tab-off]').forEach(node => node.removeAttribute('data-tab-off'))
         sidebar?.removeAttribute('data-agent-tabs')
@@ -599,10 +626,11 @@ const settleChats = (() => {
   }
 
   const CSS = `
-  .settle-chats-row { display: none; }
-  .portal-session-item:hover .settle-chats-row { display: inline-flex; }
-  .settle-chats-button { display: inline-flex; flex: none; padding: 4px; border-radius: 4px; color: var(--ui-text-tertiary); cursor: pointer; }
-  .settle-chats-button:hover { color: var(--ui-text-primary); }
+  .settle-chats-row { position: absolute; top: 50%; inset-inline-end: 2.25rem; display: none; transform: translateY(-50%); }
+  .portal-session-item:hover .portal-session-row:not([data-provisional]) .settle-chats-row { display: inline-flex; }
+  .portal-session-item:hover .portal-session-open:has(~ * .settle-chats-row) { padding-inline-end: 1.25rem; }
+  .settle-chats-button { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 1.75rem; height: 1.75rem; border-radius: var(--portal-radius-control); color: var(--ui-text-tertiary); cursor: pointer; }
+  .settle-chats-button:hover { background: var(--portal-sidebar-press); color: var(--ui-text-primary); }
   .settle-chats-section { display: flex; flex-direction: column; color: var(--portal-sidebar-meta); }
   .settle-chats-line { display: flex; flex: none; align-items: center; gap: 8px; width: 100%; min-width: 0; height: 32px; padding: 0 8px; border-radius: 6px; font-size: 12px; text-align: left; cursor: pointer; }
   .settle-chats-line:hover { color: var(--ui-text-primary); }
