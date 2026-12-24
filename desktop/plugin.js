@@ -1195,8 +1195,10 @@ const stickyApproval = (() => {
   // Your messages have z-index 40 in the app, so the card needs more to stay above them.
   // "Jump to approval" would cover the card that is already in view.
   const CSS = `
-  ${STACK} { position: sticky; bottom: calc(var(--thread-last-message-clearance, 1rem) + var(--chat-overlay-clearance, 0px)); z-index: 41; }
-  ${STACK} :is([data-slot='card-stack-surface'], [data-slot='card-stack-edge'], [data-slot='device-consent-card'], [data-approval-activity]) {
+  ${STACK} { position: sticky; bottom: calc(var(--thread-last-message-clearance, 1rem) + var(--chat-overlay-clearance, 0px)); z-index: 41; background: var(--portal-surface-stage, var(--ui-bg-chrome)); }
+  /* Covers the chat text between the card and the input. The input is on a layer above the whole chat. */
+  ${STACK}::after { content: ''; position: absolute; z-index: -1; inset-inline: 0; top: 100%; height: calc(var(--thread-last-message-clearance, 1rem) + var(--chat-overlay-clearance, 0px)); background: inherit; pointer-events: none; }
+  ${STACK} :is([data-slot='card-stack-surface'], [data-slot='card-stack-edge'], [data-slot='device-consent-card']) {
     background: linear-gradient(var(--portal-surface-card-inline, transparent) 0 0) var(--portal-surface-stage, var(--ui-bg-chrome));
   }
   ${STACK} :is([data-slot='card-stack-surface'], [data-slot='device-consent-card']) { border-color: var(--stroke-nous); box-shadow: var(--shadow-nous); }
