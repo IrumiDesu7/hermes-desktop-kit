@@ -1,7 +1,7 @@
 name: desktop-kit
 label: Desktop Kit
-version: "1.1.0"
-description: "Cleaner Hermes Desktop: agent tabs, settled chats, last model for new chats, and a usage limits page."
+version: "1.2.0"
+description: "Cleaner Hermes Desktop: agent tabs, chats that need you, approvals that stay in view, settled chats, last model for new chats, and usage limits."
 author: IrumiDesu7
 license: MIT
 homepage: https://github.com/IrumiDesu7/hermes-desktop-kit

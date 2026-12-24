@@ -1,4 +1,5 @@
-// Desktop Kit for Hermes Desktop: agent tabs, settled chats, last model for new chats, usage limits.
+// Desktop Kit for Hermes Desktop: agent tabs, waiting chats, approvals in view, settled chats,
+// last model for new chats, usage limits.
 // Plain ESM that the app loads as is: no build step, and only the SDK and React can be imported.
 // Each feature is one block below. The last block turns features on and off.
 import {
@@ -6,14 +7,17 @@ import {
   Button,
   cn,
   Codicon,
+  COMPOSER_AREAS,
   host,
   KEYBINDS_AREA,
   PALETTE_AREA,
+  queryClient,
   ROUTES_AREA,
   SESSION_ROW_AREAS,
   SIDEBAR_NAV_AREA,
   SIDEBAR_PROFILE_GROUP_HEADER_AREA,
   Tip,
+  useComposerSession,
   useQuery,
   useQueryClient,
   useValue
@@ -21,12 +25,262 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
+// Which chats of the agents on this device run now, and what each one waits for. Read-only.
+// It runs only while a feature uses it. The app has no slot or atom for this, so it asks the server.
+const liveChats = (() => {
+  const POLL_MS = 5000
+  const NOISY_MS = 2000
+  const AGENTS_MS = 5 * 60 * 1000
+  const ROW_RETRY_MS = 5000
+  const ROW_RETRY_MAX_MS = 60 * 1000
+  const RUNNING = ['starting', 'working', 'streaming']
+
+  // { key, id, runtimeId, ids, profile, title, state: 'needs' | 'working', kind, waits: [text], since }
+  const $chats = atom([])
+  const questions = new Map() // runtime id -> the questions its clarify tool asks now
+  const cards = new Set() // chats with an approval that can outlive its turn, such as a folder request
+  const turnStarts = new Map() // key -> ms, only when this plugin saw the turn start
+  const waitStarts = new Map() // key -> ms, only when this plugin saw the wait start
+  const seenAgents = new Set() // agents with a finished snapshot: their next new chat has just started
+  const rowRetries = new Map() // id without a row -> { at, wait }: hidden chats never get one
+  let rows = new Map() // every id of a listed chat -> its row
+  let agents = []
+  let agentsAt = 0
+  let users = 0
+  let run = 0
+  let timer = 0
+  let dueAt = 0
+  let busy = false
+  let again = false
+  let stops = []
+
+  const isLocal = connectionId => !connectionId || connectionId === 'local'
+  const keyOf = (profile, id) => `${profile}\n${id}`
+
+  function schedule(delay) {
+    if (!users) return
+    const at = Date.now() + delay
+    if (timer && dueAt <= at) return
+    clearTimeout(timer)
+    dueAt = at
+    timer = setTimeout(() => {
+      timer = 0
+      void refresh()
+    }, delay)
+  }
+
+  async function listAgents() {
+    const home = host.state.gatewayProfile.get() || 'default'
+    if (Date.now() - agentsAt > AGENTS_MS || !agents.includes(home)) {
+      agentsAt = Date.now()
+      const routes = await host.profileRoutes().catch(() => [])
+      agents = [...new Set([home, ...routes.filter(route => route.mode === 'local').map(route => route.profile)])]
+    }
+    return agents
+  }
+
+  async function findRows(ids) {
+    const missing = ids.filter(id => !rows.has(id))
+    if (!missing.some(id => Date.now() >= (rowRetries.get(id)?.at || 0))) return
+    const page = await host.listPersistedSessions(null, { profile: 'all', limit: 500 }).catch(() => null)
+    if (page?.sessions) rows = new Map()
+    for (const row of page?.sessions || []) {
+      for (const id of [row.id, row._lineage_root_id, ...(row._lineage_ids || [])]) if (id) rows.set(id, row)
+    }
+    for (const id of missing) {
+      const wait = Math.min((rowRetries.get(id)?.wait || ROW_RETRY_MS / 2) * 2, ROW_RETRY_MAX_MS)
+      if (rows.has(id)) rowRetries.delete(id)
+      else rowRetries.set(id, { at: Date.now() + wait, wait })
+    }
+  }
+
+  // The same words as the app's card: the folder or site, else the command, else the description.
+  function approvalText(approval) {
+    const command = String(approval.command || '').trim()
+    const isPlaceholder = !command || /^<[^>]+> \(/.test(command)
+    const isCommand = !approval.kind || approval.kind === 'command'
+    const target = approval.path || approval.label || approval.host
+    return target || (isCommand && !isPlaceholder ? command : String(approval.description || '').trim() || command)
+  }
+
+  async function readWait(profile, runtimeId) {
+    const reply = await host.request('approval.pending', { session_id: runtimeId, profile }).catch(() => null)
+    const approvals = reply?.approvals || []
+    if (reply && !approvals.length) cards.delete(runtimeId)
+    if (approvals.length) {
+      return { kind: 'approval', waits: approvals.map(item => approvalText(item) || 'Needs your approval') }
+    }
+    if (questions.has(runtimeId)) return { kind: 'question', waits: questions.get(runtimeId) }
+    // A password, a secret or an unseen question. The server does not say which one, so neither does the row.
+    return { kind: 'input', waits: ['Needs your input'] }
+  }
+
+  async function readAgent(profile) {
+    // The open socket answers for every agent on this device. It never starts another agent's backend.
+    const reply = await host.request('session.active_list', { profile })
+    const live = (reply?.sessions || []).filter(
+      chat => chat.status === 'waiting' || RUNNING.includes(chat.status) || cards.has(chat.id)
+    )
+    return Promise.all(
+      live.map(async chat => {
+        const asks = chat.status === 'waiting' || cards.has(chat.id)
+        const wait = asks ? await readWait(profile, chat.id) : null
+        const waits = wait && (chat.status === 'waiting' || wait.kind === 'approval')
+        return { chat, profile, wait: waits ? wait : null }
+      })
+    )
+  }
+
+  function describe({ chat, profile, wait }) {
+    const id = chat.session_key || chat.id
+    const row = rows.get(id)
+    if (!wait) {
+      // No row means a hidden chat, an agent's own chat or a job: nothing the list would show.
+      if (!row || !RUNNING.includes(chat.status) || (row.source || chat.source) === 'cron') return null
+    }
+    const owner = row?.profile || profile
+    const key = keyOf(owner, row?._lineage_root_id || id)
+    const now = seenAgents.has(profile) ? Date.now() : null
+    // Null means that it was already running: its real start is unknown, so no time is shown.
+    if (!turnStarts.has(key)) turnStarts.set(key, now)
+    if (!wait) waitStarts.delete(key)
+    else if (!waitStarts.has(key)) waitStarts.set(key, now)
+    return {
+      key,
+      id: row?.id || id,
+      runtimeId: chat.id,
+      ids: [...new Set([chat.id, id, row?.id, row?._lineage_root_id, ...(row?._lineage_ids || [])].filter(Boolean))],
+      profile: owner,
+      title: chat.title || row?.title || row?.preview || chat.preview || 'Untitled chat',
+      state: wait ? 'needs' : 'working',
+      kind: wait?.kind || null,
+      waits: wait?.waits || [],
+      since: (wait ? waitStarts.get(key) : turnStarts.get(key)) || null
+    }
+  }
+
+  async function refresh() {
+    if (busy) {
+      again = true
+      return
+    }
+    busy = true
+    const mine = run
+    try {
+      let next = []
+      if (isLocal(host.state.connectionId.get())) {
+        const names = await listAgents()
+        const replies = await Promise.all(names.map(name => readAgent(name).catch(() => null)))
+        const found = replies.flatMap(reply => reply || [])
+        await findRows(found.map(({ chat }) => chat.session_key || chat.id))
+        if (mine !== run) return
+        const failed = names.filter((_, index) => !replies[index])
+        // An agent that did not answer keeps its last known chats.
+        const byKey = new Map($chats.get().filter(chat => failed.includes(chat.profile)).map(chat => [chat.key, chat]))
+        for (const item of found) {
+          const chat = describe(item)
+          if (chat && !byKey.has(chat.key)) byKey.set(chat.key, chat)
+        }
+        next = [...byKey.values()]
+        names.forEach((name, index) => replies[index] && seenAgents.add(name))
+      }
+      for (const starts of [turnStarts, waitStarts]) {
+        for (const key of starts.keys()) if (!next.some(chat => chat.key === key)) starts.delete(key)
+      }
+      if (JSON.stringify(next) !== JSON.stringify($chats.get())) $chats.set(next)
+    } catch (error) {
+      console.warn('[live-chats]', error)
+    } finally {
+      busy = false
+      if (again) {
+        again = false
+        schedule(0)
+      } else if (mine === run && ($chats.get().length || Object.values(host.state.busyBySession.get()).some(Boolean))) {
+        schedule(POLL_MS)
+      }
+    }
+  }
+
+  function readQuestions(payload) {
+    const asked = Array.isArray(payload?.args?.questions) ? payload.args.questions : []
+    const texts = asked.map(item => String(item?.question || '').trim()).filter(Boolean)
+    return texts.length ? texts : ['Has a question']
+  }
+  const isClarify = payload => /(^|__)clarify$/.test(payload?.name || '')
+
+  function listen() {
+    const on = (type, act, delay = 200) =>
+      host.onEvent(type, event => {
+        if (!isLocal(event.connectionId)) return
+        if (act?.(event.session_id, event.payload) !== false) schedule(delay)
+      })
+    const forget = id => void questions.delete(id)
+    const startTurn = id => {
+      forget(id)
+      const chat = $chats.get().find(item => item.runtimeId === id)
+      if (chat) turnStarts.delete(chat.key)
+    }
+    return [
+      on('tool.start', (id, payload) => isClarify(payload) && Boolean(questions.set(id, readQuestions(payload)))),
+      on('tool.complete', (id, payload) => isClarify(payload) && forget(id)),
+      // Some turns ask one card per question and send these events instead.
+      on('clarify.request', (id, payload) => void questions.set(id, [payload?.question || 'Has a question'])),
+      on('clarify.settled'),
+      on('approval.request', id => void cards.add(id)),
+      on('approval.settled'),
+      on('request.cancel'),
+      on('message.start', startTurn),
+      on('message.complete', forget),
+      on('error', forget),
+      on('gateway.ready'),
+      on('session.info', null, NOISY_MS),
+      on('sessions.changed', null, NOISY_MS),
+      host.state.busyBySession.listen(() => schedule(200)),
+      host.state.connectionId.listen(() => schedule(200)),
+      host.state.gateway.listen(state => state === 'open' && schedule(200))
+    ]
+  }
+
+  function stop() {
+    run += 1
+    clearTimeout(timer)
+    timer = 0
+    again = false
+    stops.splice(0).forEach(dispose => dispose())
+    for (const memory of [questions, cards, turnStarts, waitStarts, seenAgents, rowRetries, rows]) memory.clear()
+    agentsAt = 0
+    $chats.set([])
+  }
+
+  return {
+    $chats,
+    isLocal,
+    // Returns the release function. The last release stops every listener and timer.
+    use() {
+      users += 1
+      if (users === 1) {
+        stops = listen()
+        schedule(0)
+      }
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        users -= 1
+        if (!users) stop()
+      }
+    }
+  }
+})()
+
 // One agent at a time, like browser profiles: the agents become round tabs at the foot of the sidebar.
 // The app has no slot for this, so the plugin works on the sidebar's own markup:
 // it hides the other agents and forwards every action to the app's own buttons.
 const agentTabs = (() => {
   const GROUP = '[data-slot="agent-group"]'
-  const NEWS = '.portal-row-mark:is([data-state="unread"], [data-state="working"], [data-state="needs-input"])'
+  // A folded agent has no rows: its heading sums them up in one mark.
+  const NEWS =
+    ':is(.portal-row-mark, [data-slot="collapsed-live-rollup"]):is([data-state="unread"], [data-state="working"], [data-state="needs-input"])'
 
   let sidebar = null
   let dock = null
@@ -78,10 +332,17 @@ const agentTabs = (() => {
       )
   }
 
+  function needsMe(name) {
+    const owner = owners.get(name)
+    if (!owner || !liveChats.isLocal(owner[0])) return false
+    return liveChats.$chats.get().some(chat => chat.state === 'needs' && chat.profile === owner[1])
+  }
+
   function drawTab(group) {
     const name = nameOf(group)
     const isSelected = name === selected
-    const hasNews = !isSelected && Boolean(group.querySelector(NEWS))
+    const isNeeded = !isSelected && needsMe(name)
+    const hasNews = isNeeded || (!isSelected && Boolean(group.querySelector(NEWS)))
 
     const tab = document.createElement('button')
     tab.type = 'button'
@@ -89,7 +350,7 @@ const agentTabs = (() => {
     tab.title = name
     tab.dataset.agent = name
     tab.setAttribute('aria-pressed', String(isSelected))
-    tab.setAttribute('aria-label', hasNews ? `${name}, has activity` : name)
+    tab.setAttribute('aria-label', isNeeded ? `${name}, needs you` : hasNews ? `${name}, has activity` : name)
 
     const avatar = group.querySelector('.portal-agent-avatar')?.cloneNode(true)
     if (avatar) {
@@ -278,7 +539,8 @@ const agentTabs = (() => {
   }
   .portal-sidebar[data-agent-tabs='on'] .portal-session-meta-agent { display: none; }
   .portal-sidebar[data-agent-tabs] .portal-agent-body-clip { display: flex; flex-direction: column; }
-  .portal-sidebar[data-agent-tabs] .portal-agent-header-slot { order: 1; padding: 0; }
+  .portal-sidebar[data-agent-tabs] .portal-agent-header-slot { display: contents; }
+  .portal-sidebar[data-agent-tabs] .portal-agent-header-slot > :not(.needs-you) { order: 1; }
   .agent-tabs {
     order: 99;
     display: flex;
@@ -340,12 +602,14 @@ const agentTabs = (() => {
       window.addEventListener('keydown', redirectShortcut, true)
       window.addEventListener('input', onInput, true)
       const stopFocus = host.state.focusedStoredSessionId.listen(schedule)
+      const stopChats = liveChats.$chats.listen(schedule)
       const timer = setInterval(attach, 1000)
       attach()
 
       ctx.onDispose?.(() => {
         clearInterval(timer)
         stopFocus()
+        stopChats()
         observer.disconnect()
         cancelAnimationFrame(frame)
         window.removeEventListener('click', redirectNewChat, true)
@@ -373,6 +637,7 @@ const settleChats = (() => {
   const storedIds = new Map() // runtime session id -> stored session id
   const working = new Set() // chats with a settle or reopen in progress
   let storage
+  let isRunning = false
 
   const saveSettled = next => {
     $settled.set(next)
@@ -504,6 +769,13 @@ const settleChats = (() => {
       const settled = id && findSettled(id)
       if (settled) void reopenSafely(settled[0])
     }
+  }
+
+  // For a chat that waits for the user: it must not stay hidden.
+  function reopenIfSettled(ids) {
+    if (!isRunning) return
+    const settled = ids.map(findSettled).find(Boolean)
+    if (settled) void reopenSafely(settled[0])
   }
 
   const stop = event => event.stopPropagation()
@@ -644,7 +916,9 @@ const settleChats = (() => {
   `
 
   return {
+    reopenIfSettled,
     register(ctx) {
+      isRunning = true
       storage = ctx.storage
       adoptStandaloneData()
       $settled.set(storage.get('settled', {}))
@@ -704,12 +978,328 @@ const settleChats = (() => {
       void autoSettleSafely()
 
       ctx.onDispose?.(() => {
+        isRunning = false
         stopInfo()
         stopBusy()
         stopFocusedBusy()
         clearInterval(timer)
         style.remove()
         storedIds.clear()
+      })
+    }
+  }
+})()
+
+// "Needs you" and "Working" at the top of each agent, so a waiting chat is never lost in the list.
+// It only shows what a chat waits for. The answer is given in the chat, on the app's own card.
+const needsYou = (() => {
+  const OFF = 'data-needs-you-off'
+  const $shown = atom({}) // agent -> how many sections of it are on screen
+
+  const count = (profile, change) => $shown.set({ ...$shown.get(), [profile]: ($shown.get()[profile] || 0) + change })
+
+  function age(since, now) {
+    if (!since) return ''
+    const minutes = Math.floor((now - since) / 60000)
+    if (minutes < 1) return 'now'
+    if (minutes < 60) return `${minutes}m`
+    const hours = Math.floor(minutes / 60)
+    return hours < 24 ? `${hours}h ${minutes % 60}m` : `${Math.floor(hours / 24)}d`
+  }
+
+  // Sits in every chat row and hides the row while a section shows the same chat.
+  // The attribute works only with the style below, so a removed style brings every row back.
+  function RowSwitch({ sessionId }) {
+    const chats = useValue(liveChats.$chats)
+    const shown = useValue($shown)
+    const ref = useRef(null)
+    const isOff = chats.some(chat => shown[chat.profile] > 0 && chat.ids.includes(sessionId))
+
+    useLayoutEffect(() => {
+      const item = ref.current?.closest('.portal-session-item')
+      if (!item || !isOff) return
+      item.setAttribute(OFF, '')
+      return () => item.removeAttribute(OFF)
+    }, [isOff])
+
+    return jsx('span', { ref, hidden: true })
+  }
+
+  function ChatRow({ chat, now, isOpen }) {
+    const time = age(chat.since, now)
+    const [first, ...more] = chat.waits
+    const ref = useRef(null)
+    const [hasTip, setHasTip] = useState(false)
+    // The tooltip only repeats the row, so it opens only when the row cannot show everything.
+    const isCut = () =>
+      more.length > 0 ||
+      [...(ref.current?.querySelectorAll('.needs-you-text') || [])].some(text => text.scrollWidth > text.clientWidth + 1)
+    const open = () =>
+      host.openSession(chat.id, { profile: chat.profile }).catch(error => {
+        console.warn('[needs-you]', error)
+        host.notify({ kind: 'error', message: 'Could not open the chat.' })
+      })
+
+    return jsx(Tip, {
+      className: 'needs-you-card',
+      side: 'right',
+      align: 'start',
+      sideOffset: 12,
+      boundary: 'viewport',
+      open: hasTip,
+      onOpenChange: next => setHasTip(next && isCut()),
+      label: jsxs('span', {
+        className: 'needs-you-tip',
+        children: [jsx('strong', { children: chat.title }), ...chat.waits.map((wait, index) => jsx('span', { children: wait }, index))]
+      }),
+      children: jsxs('button', {
+        ref,
+        type: 'button',
+        className: 'needs-you-row',
+        'aria-current': isOpen ? 'page' : undefined,
+        onClick: () => void open(),
+        children: [
+          jsxs('span', {
+            className: 'needs-you-line',
+            children: [
+              jsx('span', { className: 'needs-you-text', children: chat.title }),
+              time && jsx('span', { className: 'needs-you-age', children: time })
+            ]
+          }),
+          first &&
+            jsxs('span', {
+              className: 'needs-you-line needs-you-wait',
+              children: [
+                jsx('span', { className: 'needs-you-text', children: first.replace(/\s+/g, ' ') }),
+                more.length > 0 && jsx('span', { className: 'needs-you-age', children: `+${more.length}` })
+              ]
+            })
+        ]
+      })
+    })
+  }
+
+  function Group({ label, chats, now, focused, isUrgent }) {
+    return jsxs('div', {
+      role: 'group',
+      'aria-label': label,
+      children: [
+        jsxs('div', {
+          className: 'needs-you-head',
+          'data-urgent': isUrgent ? '' : undefined,
+          children: [
+            label,
+            jsx('span', { className: 'needs-you-count', children: chats.length })
+          ]
+        }),
+        ...chats.map(chat => jsx(ChatRow, { chat, now, isOpen: chat.ids.includes(focused) }, chat.key))
+      ]
+    })
+  }
+
+  function Sections({ profile }) {
+    const chats = useValue(liveChats.$chats).filter(chat => chat.profile === profile)
+    const focused = useValue(host.state.focusedStoredSessionId)
+    const [now, setNow] = useState(() => Date.now())
+    const isEmpty = chats.length === 0
+
+    useLayoutEffect(() => {
+      count(profile, 1)
+      return () => count(profile, -1)
+    }, [profile])
+    useEffect(() => {
+      if (isEmpty) return
+      setNow(Date.now())
+      const timer = setInterval(() => setNow(Date.now()), 30000)
+      return () => clearInterval(timer)
+    }, [isEmpty])
+
+    if (isEmpty) return null
+    // A chat that started after the last tick must not show a negative age.
+    const time = Math.max(now, ...chats.map(chat => chat.since || 0))
+    const needs = chats.filter(chat => chat.state === 'needs')
+    const working = chats.filter(chat => chat.state === 'working')
+    return jsxs('div', {
+      className: 'needs-you',
+      children: [
+        needs.length > 0 && jsx(Group, { label: 'Needs you', chats: needs, now: time, focused, isUrgent: true }),
+        working.length > 0 && jsx(Group, { label: 'Working', chats: working, now: time, focused })
+      ]
+    })
+  }
+
+  const CSS = `
+  .portal-session-item[${OFF}],
+  [data-slot='pinned-section'][data-open='true']:has([${OFF}]):not(:has([data-session-key]:not([${OFF}], [data-tab-off]))) { display: none; }
+  .needs-you { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding-block-end: 4px; }
+  .needs-you-head { display: flex; align-items: center; height: 32px; padding: 0 8px; color: var(--portal-sidebar-meta, var(--ui-text-tertiary)); font-size: 12px; font-weight: 500; }
+  .needs-you-count { margin-inline-start: auto; font-weight: 400; font-variant-numeric: tabular-nums; }
+  .needs-you-head[data-urgent] { color: var(--portal-status-attention, var(--ui-status-warning)); }
+  .needs-you-row { display: flex; flex-direction: column; justify-content: center; gap: 2px; width: 100%; min-width: 0; min-height: 36px; padding: 6px 8px; border-radius: var(--portal-sidebar-row-radius, 6px); color: var(--ui-text-primary); text-align: start; cursor: pointer; }
+  .needs-you-row:hover { background: var(--portal-sidebar-hover, var(--chrome-action-hover)); }
+  .needs-you-row[aria-current] { background: var(--portal-sidebar-press, var(--chrome-action-hover)); }
+  .needs-you-row:focus-visible { outline: var(--portal-focus-ring-width, 2px) solid var(--portal-focus-ring-color, var(--ui-accent)); outline-offset: -2px; }
+  .needs-you-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: var(--portal-type-ui-size, 13px); line-height: 1.4; }
+  .needs-you-wait { color: var(--ui-text-secondary); font-size: 12px; }
+  .needs-you-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .needs-you-age { flex: none; color: var(--portal-sidebar-meta, var(--ui-text-tertiary)); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .needs-you-card { width: max-content; max-width: min(20rem, calc(100vw - 1rem)); padding: 10px 12px; border: 1px solid var(--ui-stroke-secondary); border-radius: var(--portal-radius-floating, 8px); background: var(--ui-bg-elevated); box-shadow: var(--portal-shadow-floating, none); color: var(--ui-text-secondary); font-size: 12px; font-weight: 400; line-height: 1.5; }
+  .needs-you-card [data-slot='tooltip-arrow'] { visibility: hidden; }
+  .needs-you-tip { display: flex; flex-direction: column; gap: 4px; max-height: 50vh; overflow: hidden; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .needs-you-tip strong { color: var(--ui-text-primary); font-weight: 500; }
+  `
+
+  return {
+    register(ctx) {
+      const style = document.createElement('style')
+      style.textContent = CSS
+      document.head.append(style)
+
+      ctx.register({
+        id: 'needs-you',
+        area: SIDEBAR_PROFILE_GROUP_HEADER_AREA,
+        order: -1, // above Settled
+        data: {
+          render: ({ connectionId, profile }) => (liveChats.isLocal(connectionId) ? jsx(Sections, { profile }) : null)
+        }
+      })
+      ctx.register({
+        id: 'needs-you-row',
+        area: SESSION_ROW_AREAS.trailing,
+        data: { render: ({ sessionId }) => jsx(RowSwitch, { sessionId }) }
+      })
+
+      const stopChats = liveChats.$chats.listen(chats => {
+        for (const chat of chats) if (chat.state === 'needs') settleChats.reopenIfSettled(chat.ids)
+      })
+      const release = liveChats.use()
+
+      ctx.onDispose?.(() => {
+        stopChats()
+        release()
+        style.remove()
+      })
+    }
+  }
+})()
+
+// The app draws an approval at the end of the chat, so it scrolls away. Keep that same card in view.
+// CSS only: the app still owns the card, its buttons and the answer.
+// A question is drawn inside a message, where sticky cannot hold it: a bar above the input points to it.
+const stickyApproval = (() => {
+  const LIVE_QUESTION = '[data-clarify-batch]'
+  const CARDS = `[data-slot='tool-approval-card'], [data-slot='device-consent-card']`
+  const STACK = `:root [data-slot='aui_thread-content'] [data-slot='tool-approval-stack']:has(${CARDS})`
+
+  // The clearance is the app's own distance from the end of the chat to the input and its status tray.
+  // Your messages have z-index 40 in the app, so the card needs more to stay above them.
+  // "Jump to approval" would cover the card that is already in view.
+  const CSS = `
+  ${STACK} { position: sticky; bottom: calc(var(--thread-last-message-clearance, 1rem) + var(--chat-overlay-clearance, 0px)); z-index: 41; }
+  ${STACK} :is([data-slot='card-stack-surface'], [data-slot='card-stack-edge'], [data-slot='device-consent-card'], [data-approval-activity]) {
+    background: linear-gradient(var(--portal-surface-card-inline, transparent) 0 0) var(--portal-surface-stage, var(--ui-bg-chrome));
+  }
+  ${STACK} :is([data-slot='card-stack-surface'], [data-slot='device-consent-card']) { border-color: var(--stroke-nous); box-shadow: var(--shadow-nous); }
+  ${STACK} [data-slot='tool-approval-card'] > :is(pre, [data-slot='tool-approval-target'], [data-slot='tool-approval-jobs'], [data-slot='tool-approval-why'], [data-slot='tool-approval-effect']) { max-height: min(10rem, 25vh); overflow-y: auto; }
+  [data-chat-surface] .thread-jump-button.text-primary { display: none; }
+  .question-bar { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 4px 4px 8px; border: 1px solid var(--ui-stroke-tertiary); border-radius: 6px; background: var(--ui-bg-secondary); color: var(--ui-text-primary); font-size: 12px; }
+  .question-bar-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  `
+
+  const surfaceOf = node => node?.closest('[data-chat-surface]')
+
+  // True while the question of this chat is on the page, but outside the part that the input leaves free.
+  function useIsOutOfView(ref, isAsking) {
+    const [isOut, setIsOut] = useState(false)
+    useEffect(() => {
+      if (!isAsking) return
+      let observer = null
+      let card = null
+      const watch = () => {
+        const surface = surfaceOf(ref.current)
+        const found = surface?.querySelector(LIVE_QUESTION) || null
+        if (found === card) return
+        card = found
+        observer?.disconnect()
+        observer = null
+        setIsOut(false)
+        if (!card) return
+        const covered = surface.querySelector('[data-slot="composer-surface"]')?.offsetHeight || 0
+        observer = new IntersectionObserver(entries => setIsOut(!entries.at(-1).isIntersecting), {
+          root: card.closest('[data-slot="aui_thread-viewport"]'),
+          rootMargin: `0px 0px -${covered}px 0px`
+        })
+        observer.observe(card)
+      }
+      watch()
+      // The app can draw the card a moment later, or draw it again.
+      const timer = setInterval(watch, 1000)
+      return () => {
+        clearInterval(timer)
+        observer?.disconnect()
+        setIsOut(false)
+      }
+    }, [ref, isAsking])
+    return isOut
+  }
+
+  function jump(node) {
+    const card = surfaceOf(node)?.querySelector(LIVE_QUESTION)
+    const view = card?.closest('[data-slot="aui_thread-viewport"]')
+    if (!view) return
+    const offset = card.getBoundingClientRect().top - view.getBoundingClientRect().top
+    const isStill = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    // A quarter from the top: below the pinned message and above the input.
+    view.scrollBy({ top: offset - view.clientHeight / 4, behavior: isStill ? 'auto' : 'smooth' })
+  }
+
+  function QuestionBar() {
+    const { sessionId, storedSessionId } = useComposerSession()
+    const chats = useValue(liveChats.$chats)
+    const ref = useRef(null)
+    const chat = chats.find(item => item.ids.includes(sessionId) || item.ids.includes(storedSessionId))
+    const isAsking = chat?.state === 'needs' && chat.kind !== 'approval'
+    const isOut = useIsOutOfView(ref, isAsking)
+    if (!isAsking) return null
+
+    const [first, ...more] = chat.kind === 'question' ? chat.waits : ['Has a question']
+    return jsx('div', {
+      ref,
+      hidden: !isOut,
+      children:
+        isOut &&
+        jsxs('div', {
+          className: 'question-bar',
+          role: 'status',
+          children: [
+            jsx(Tip, {
+              label: [first, ...more].join('\n'),
+              children: jsx('span', { className: 'question-bar-text', children: first.replace(/\s+/g, ' ') })
+            }),
+            more.length > 0 && jsx('span', { children: `+${more.length}` }),
+            jsx(Button, {
+              type: 'button',
+              variant: 'secondary',
+              size: 'sm',
+              onClick: () => jump(ref.current),
+              children: 'Jump to question'
+            })
+          ]
+        })
+    })
+  }
+
+  return {
+    register(ctx) {
+      const style = document.createElement('style')
+      style.textContent = CSS
+      document.head.append(style)
+      ctx.register({ id: 'question-bar', area: COMPOSER_AREAS.top, render: () => jsx(QuestionBar, {}) })
+      const release = liveChats.use()
+
+      ctx.onDispose?.(() => {
+        release()
+        style.remove()
       })
     }
   }
@@ -829,6 +1419,7 @@ const usageLimits = (() => {
   const ID = 'usage-limits'
   const PATH = '/usage-limits'
   const QUERY_KEY = [ID, 'limits']
+  const $hasPage = atom(false)
 
   let rest = null
 
@@ -1168,19 +1759,183 @@ const usageLimits = (() => {
   }
 
   return {
+    PATH,
+    QUERY_KEY,
+    $hasPage,
     register(ctx) {
       rest = ctx.rest
+      $hasPage.set(true)
+      ctx.onDispose?.(() => $hasPage.set(false))
       ctx.register({ id: 'page', area: ROUTES_AREA, data: { path: PATH }, render: () => jsx(LimitsPage, {}) })
       ctx.register({ id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: PATH, label: 'Usage limits', codicon: 'dashboard' } })
     }
   }
 })()
 
+// One quiet line under the input: what is left of the plan, and how full this chat's context is.
+// It shares the data of the usage limits page. It asks again only after a turn, and only when the data is old.
+const limitsStrip = (() => {
+  const FRESH_MS = 5 * 60 * 1000 // the backend keeps its answer this long
+  const LOW = 20
+  const PLANS = ['anthropic', 'openai-codex', 'opencode-go'] // providers with session and weekly limits
+
+  const $providers = atom({}) // runtime session id -> provider, as last reported by the server
+  let rest = null
+
+  function remember(sessionId, provider) {
+    if (!sessionId || !provider || $providers.get()[sessionId] === provider) return
+    $providers.set({ ...$providers.get(), [sessionId]: provider })
+  }
+
+  // A chat that was open before this feature started has not reported its provider.
+  async function readProvider(sessionId) {
+    // The server answers with the default model while the agent is not built: trust it only if it matches the screen.
+    if (host.state.activeSessionId.get() !== sessionId) return
+    const options = await host.request('model.options', { session_id: sessionId })
+    if (host.state.activeSessionId.get() !== sessionId || options?.model !== host.state.model.get()) return
+    if (!$providers.get()[sessionId]) remember(sessionId, options.provider)
+  }
+
+  function refreshOld() {
+    const query = queryClient.getQueryState(usageLimits.QUERY_KEY)
+    const asked = Math.max(query?.dataUpdatedAt || 0, query?.errorUpdatedAt || 0)
+    if (Date.now() - asked >= FRESH_MS) void queryClient.invalidateQueries({ queryKey: usageLimits.QUERY_KEY })
+  }
+
+  function limitParts(data, provider) {
+    const windows = data?.providers?.find(item => item.id === provider)?.windows || []
+    return ['Session', 'Weekly'].flatMap(name => {
+      const win = windows.find(item => item.label.replace(/^Go · /, '') === name)
+      // After its reset time the old number is wrong, and the new one is not known yet.
+      const isOver = win?.resets_at && Date.parse(win.resets_at) <= Date.now()
+      if (typeof win?.used_percent !== 'number' || isOver) return []
+      const left = Math.round(Math.max(0, Math.min(100, 100 - win.used_percent)))
+      return [{ text: `${name} ${left}% left`, isLow: left <= LOW }]
+    })
+  }
+
+  function contextPart(usage) {
+    if (!usage?.context_max || usage.context_used == null || usage.context_percent == null) return []
+    const used = Math.round(Math.max(0, Math.min(100, usage.context_percent)))
+    return [{ text: `Context ${usage.context_estimated ? '~' : ''}${used}% used`, isLow: 100 - used <= LOW }]
+  }
+
+  // The slot does not say which chat it belongs to. The chat around it does.
+  function useIsFocused(target) {
+    const focused = useValue(host.state.focusedSessionId)
+    const active = useValue(host.state.activeSessionId)
+    const stored = useValue(host.state.focusedStoredSessionId)
+    if (!target || !focused) return false
+    return target === 'main' ? focused === active : target === `tile:${stored}`
+  }
+
+  function Line() {
+    const sessionId = useValue(host.state.focusedSessionId)
+    const owner = useValue(host.state.focusedSessionOwner)
+    const usage = useValue(host.state.focusedUsage)
+    const provider = useValue($providers)[sessionId]
+    const hasPage = useValue(usageLimits.$hasPage)
+    // The limits are read on this device, so they say nothing about an agent on another machine.
+    const hasPlan = PLANS.includes(provider) && liveChats.isLocal(owner?.connectionId)
+    const { data } = useQuery({
+      queryKey: usageLimits.QUERY_KEY,
+      queryFn: () => rest('/limits'),
+      enabled: hasPlan,
+      staleTime: FRESH_MS
+    })
+
+    useEffect(() => {
+      if (provider) return
+      const timer = setTimeout(() => readProvider(sessionId).catch(error => console.warn('[limits-strip]', error)), 1500)
+      return () => clearTimeout(timer)
+    }, [sessionId, provider])
+
+    const parts = [...(hasPlan ? limitParts(data, provider) : []), ...contextPart(usage)]
+    if (!parts.length) return null
+    const children = parts.map((part, index) =>
+      jsxs(
+        'span',
+        {
+          children: [index > 0 && ' · ', jsx('span', { 'data-low': part.isLow ? '' : undefined, children: part.text })]
+        },
+        part.text
+      )
+    )
+    if (!hasPage) return jsx('div', { className: 'limits-strip', children })
+    return jsx(Tip, {
+      label: 'Open usage limits',
+      children: jsx('button', {
+        type: 'button',
+        className: 'limits-strip',
+        onClick: () => host.navigate(usageLimits.PATH),
+        children
+      })
+    })
+  }
+
+  function Strip() {
+    const ref = useRef(null)
+    const [target, setTarget] = useState(undefined)
+    useLayoutEffect(() => {
+      setTarget(ref.current?.closest('[data-composer-target]')?.dataset.composerTarget || null)
+    }, [])
+    const isFocused = useIsFocused(target)
+    // An empty slot takes no space, so the marker leaves as soon as it has found its chat.
+    if (target === undefined) return jsx('span', { ref, hidden: true })
+    return isFocused ? jsx(Line, {}) : null
+  }
+
+  const CSS = `
+  .limits-strip { max-width: 100%; overflow: hidden; padding: 0 8px; border-radius: 4px; color: var(--ui-text-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+  button.limits-strip { cursor: pointer; }
+  button.limits-strip:hover { color: var(--ui-text-secondary); }
+  button.limits-strip:focus-visible { outline: var(--portal-focus-ring-width, 2px) solid var(--portal-focus-ring-color, var(--ui-accent)); outline-offset: -1px; }
+  .limits-strip [data-low] { color: var(--portal-status-attention, var(--ui-status-warning)); }
+  /* While the app shows its "Approvals off" button under the input, the line shares that row. */
+  @supports (top: anchor(--a top)) {
+    .portal-composer-approvals { anchor-name: --kit-approvals-row; }
+    .portal-composer-approvals .portal-approvals-off { anchor-name: --kit-approvals; }
+    [data-slot='composer-root']:has(.portal-approvals-off) ~ :has(> .limits-strip:only-child) { padding-top: 0; }
+    [data-slot='composer-root']:has(.portal-approvals-off) ~ * > .limits-strip {
+      position: absolute;
+      inset-inline-start: anchor(--kit-approvals-row start);
+      top: anchor(--kit-approvals top);
+      bottom: anchor(--kit-approvals bottom);
+      height: 16px;
+      margin-block: auto;
+      max-width: calc(anchor-size(--kit-approvals-row width) - anchor-size(--kit-approvals width) - 12px);
+    }
+  }
+  `
+
+  return {
+    register(ctx) {
+      rest = ctx.rest
+      const style = document.createElement('style')
+      style.textContent = CSS
+      document.head.append(style)
+      ctx.register({ id: 'limits-strip', area: COMPOSER_AREAS.underside, render: () => jsx(Strip, {}) })
+      const stopInfo = host.onEvent('session.info', event => remember(event.session_id, event.payload?.provider))
+      const stopTurn = host.onEvent('message.complete', refreshOld)
+
+      ctx.onDispose?.(() => {
+        stopInfo()
+        stopTurn()
+        $providers.set({})
+        style.remove()
+      })
+    }
+  }
+})()
+
 const FEATURES = [
   { id: 'agent-tabs', label: 'Agent tabs', feature: agentTabs },
+  { id: 'needs-you', label: 'Needs you', feature: needsYou },
+  { id: 'sticky-approval', label: 'Keep approvals in view', feature: stickyApproval },
   { id: 'settle-chats', label: 'Settle chats', feature: settleChats },
   { id: 'carry-model', label: 'New chats keep the last model', feature: carryModel },
-  { id: 'usage-limits', label: 'Usage limits', feature: usageLimits }
+  { id: 'usage-limits', label: 'Usage limits', feature: usageLimits },
+  { id: 'limits-strip', label: 'Limits under the input', feature: limitsStrip }
 ]
 
 // Runs one feature with its own cleanup, so it can stop while the others keep running.
