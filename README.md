@@ -5,7 +5,7 @@ One plugin that makes the Hermes desktop app calmer. Settling chats and the limi
 | Feature | What it does |
 |---|---|
 | Agent tabs | Shows one agent at a time. Switch with the round tabs at the bottom of the sidebar. |
-| Needs you | Puts the chats that wait for you at the top of each agent, with the exact command or question. Running chats are listed under **Working**. |
+| Needs you | Puts the chats that wait for you at the top of each agent, with the exact command or question. Failed chats and unread replies are listed there too, until you open them. Running chats are listed under **Working**. |
 | Keep approvals in view | An approval stays above the input when you scroll up. For a question, a bar takes you to it. |
 | Settle chats | Moves a finished chat out of the list, into **Settled**. A new message brings it back. |
 | Last model for new chats | A new chat starts with the model and effort of the chat you have open. |
@@ -43,6 +43,8 @@ Press Cmd+K and run **Reopen all settled chats**. Settled chats use the app's ow
 - Settle, Needs you and the limits line work for agents on this device, not for remote machines.
 - **Needs you** shows "Needs your input" for a password, a secret, or a question that was asked before the app was open.
 - A chat that was already running when the app opened shows no time.
+- A failure that happened while the app was closed is not listed under **Needs you**.
+- **Needs you** reads the app's own unread marks. A reply that arrived while the app was closed can be missing there.
 - While an approval waits, the app's "Jump to approval" button is hidden, because the card is already in view.
 
 ## Privacy

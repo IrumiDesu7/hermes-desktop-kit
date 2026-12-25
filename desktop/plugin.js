@@ -25,17 +25,20 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
-// Which chats of the agents on this device run now, and what each one waits for. Read-only.
+// Which chats of the agents on this device run now, what each one waits for, and which ones failed
+// or have an unread reply. Read-only.
 // It runs only while a feature uses it. The app has no slot or atom for this, so it asks the server.
 const liveChats = (() => {
   const POLL_MS = 5000
+  const QUIET_POLL_MS = 15000 // only unread or failed chats: nothing runs
   const NOISY_MS = 2000
+  const ROWS_MS = 15000
   const AGENTS_MS = 5 * 60 * 1000
   const ROW_RETRY_MS = 5000
   const ROW_RETRY_MAX_MS = 60 * 1000
   const RUNNING = ['starting', 'working', 'streaming']
 
-  // { key, id, runtimeId, ids, profile, title, state: 'needs' | 'working', kind, waits: [text], since }
+  // { key, id, runtimeId, ids, profile, title, state: 'needs' | 'failed' | 'unread' | 'working', kind, waits: [text], since }
   const $chats = atom([])
   const questions = new Map() // runtime id -> the questions its clarify tool asks now
   const cards = new Set() // chats with an approval that can outlive its turn, such as a folder request
@@ -43,7 +46,12 @@ const liveChats = (() => {
   const waitStarts = new Map() // key -> ms, only when this plugin saw the wait start
   const seenAgents = new Set() // agents with a finished snapshot: their next new chat has just started
   const rowRetries = new Map() // id without a row -> { at, wait }: hidden chats never get one
+  const endedTurns = new Map() // runtime id -> { text, at } for a failed turn, else null, until its stored chat is known
+  let failures = {} // key -> { text, at }: failed chats that the user has not opened since
+  let storage = null
   let rows = new Map() // every id of a listed chat -> its row
+  let rowsAt = 0
+  let rowsOld = true
   let agents = []
   let agentsAt = 0
   let users = 0
@@ -56,6 +64,7 @@ const liveChats = (() => {
 
   const isLocal = connectionId => !connectionId || connectionId === 'local'
   const keyOf = (profile, id) => `${profile}\n${id}`
+  const isLive = chat => chat.state === 'needs' || chat.state === 'working'
 
   function schedule(delay) {
     if (!users) return
@@ -81,10 +90,15 @@ const liveChats = (() => {
 
   async function findRows(ids) {
     const missing = ids.filter(id => !rows.has(id))
-    if (!missing.some(id => Date.now() >= (rowRetries.get(id)?.at || 0))) return
+    const isDue = rowsOld && Date.now() - rowsAt >= ROWS_MS
+    if (!isDue && !missing.some(id => Date.now() >= (rowRetries.get(id)?.at || 0))) return
+    rowsAt = Date.now()
+    rowsOld = false
     const page = await host.listPersistedSessions(null, { profile: 'all', limit: 500 }).catch(() => null)
     if (page?.sessions) rows = new Map()
+    else rowsOld = true
     for (const row of page?.sessions || []) {
+      if (row.hidden) continue
       for (const id of [row.id, row._lineage_root_id, ...(row._lineage_ids || [])]) if (id) rows.set(id, row)
     }
     for (const id of missing) {
@@ -92,6 +106,82 @@ const liveChats = (() => {
       if (rows.has(id)) rowRetries.delete(id)
       else rowRetries.set(id, { at: Date.now() + wait, wait })
     }
+  }
+
+  const rowIds = row => [row.id, row._lineage_root_id, ...(row._lineage_ids || [])].filter(Boolean)
+  const rowKey = (row, profile) => keyOf(row.profile || profile || 'default', row._lineage_root_id || row.id)
+
+  // The app's own unread marks: agent -> chat ids. It adds one when a chat ends off screen and removes it
+  // when the chat is opened. A plugin has no atom for them.
+  function readMarks() {
+    try {
+      const marks = JSON.parse(localStorage.getItem('hermes.desktop.unreadFinishedSessions') || '{}') || {}
+      // An id that starts with a null character belongs to an agent's own chat, which has no row.
+      return new Map(
+        Object.entries(marks).map(([profile, ids]) => [profile, new Set(ids.filter(id => !id.startsWith('\0')))])
+      )
+    } catch {
+      return new Map()
+    }
+  }
+
+  function setFailure(key, failure) {
+    if (!failure && !failures[key]) return
+    const { [key]: _, ...rest } = failures
+    failures = failure ? { ...rest, [key]: failure } : rest
+    storage?.set('failures', failures)
+  }
+
+  // Ties each ended turn to its stored chat. A new turn in the same chat clears the failure.
+  function noteFailures(found) {
+    const focused = host.state.focusedStoredSessionId.get()
+    for (const { chat, profile } of found) {
+      const row = rows.get(chat.session_key || chat.id)
+      if (!row) continue
+      const key = rowKey(row, profile)
+      if (RUNNING.includes(chat.status)) setFailure(key, null)
+      else if (endedTurns.has(chat.id)) {
+        setFailure(key, rowIds(row).includes(focused) ? null : endedTurns.get(chat.id))
+        endedTurns.delete(chat.id)
+      }
+    }
+  }
+
+  // Chats that ended while the user was elsewhere: the failed ones first, then the newest reply first.
+  function endedChats(marks, taken) {
+    const focused = host.state.focusedStoredSessionId.get()
+    const ended = []
+    for (const row of new Set(rows.values())) {
+      const ids = rowIds(row)
+      const key = rowKey(row)
+      if (row.source === 'cron' || taken.has(key) || ids.includes(focused)) continue
+      const marked = marks.get(row.profile || 'default')
+      if (!row.unread && !ids.some(id => marked?.has(id))) continue
+      const failure = failures[key]
+      ended.push({
+        key,
+        id: row.id,
+        runtimeId: null,
+        ids: [...new Set(ids)],
+        profile: row.profile || 'default',
+        title: row.title || row.preview || 'Untitled chat',
+        state: failure ? 'failed' : 'unread',
+        kind: null,
+        waits: [failure ? `Failed: ${failure.text}` : 'Unread reply'],
+        since: failure?.at || (row.last_active || row.started_at || 0) * 1000 || null
+      })
+    }
+    return ended.sort((a, b) => (a.state === b.state ? b.since - a.since : a.state === 'failed' ? -1 : 1))
+  }
+
+  // Opening a chat counts as reading it.
+  function markOpened(id) {
+    const row = id && rows.get(id)
+    if (row) {
+      row.unread = false
+      setFailure(rowKey(row), null)
+    }
+    schedule(200)
   }
 
   // The same words as the app's card: the folder or site, else the command, else the description.
@@ -119,7 +209,7 @@ const liveChats = (() => {
     // The open socket answers for every agent on this device. It never starts another agent's backend.
     const reply = await host.request('session.active_list', { profile })
     const live = (reply?.sessions || []).filter(
-      chat => chat.status === 'waiting' || RUNNING.includes(chat.status) || cards.has(chat.id)
+      chat => chat.status === 'waiting' || RUNNING.includes(chat.status) || cards.has(chat.id) || endedTurns.has(chat.id)
     )
     return Promise.all(
       live.map(async chat => {
@@ -172,16 +262,20 @@ const liveChats = (() => {
         const names = await listAgents()
         const replies = await Promise.all(names.map(name => readAgent(name).catch(() => null)))
         const found = replies.flatMap(reply => reply || [])
-        await findRows(found.map(({ chat }) => chat.session_key || chat.id))
+        const marks = readMarks()
+        await findRows([...found.map(({ chat }) => chat.session_key || chat.id), ...[...marks.values()].flatMap(ids => [...ids])])
         if (mine !== run) return
+        noteFailures(found)
         const failed = names.filter((_, index) => !replies[index])
         // An agent that did not answer keeps its last known chats.
-        const byKey = new Map($chats.get().filter(chat => failed.includes(chat.profile)).map(chat => [chat.key, chat]))
+        const byKey = new Map(
+          $chats.get().filter(chat => isLive(chat) && failed.includes(chat.profile)).map(chat => [chat.key, chat])
+        )
         for (const item of found) {
           const chat = describe(item)
           if (chat && !byKey.has(chat.key)) byKey.set(chat.key, chat)
         }
-        next = [...byKey.values()]
+        next = [...byKey.values(), ...endedChats(marks, byKey)]
         names.forEach((name, index) => replies[index] && seenAgents.add(name))
       }
       for (const starts of [turnStarts, waitStarts]) {
@@ -195,8 +289,10 @@ const liveChats = (() => {
       if (again) {
         again = false
         schedule(0)
-      } else if (mine === run && ($chats.get().length || Object.values(host.state.busyBySession.get()).some(Boolean))) {
-        schedule(POLL_MS)
+      } else if (mine === run) {
+        const isBusy = $chats.get().some(isLive) || Object.values(host.state.busyBySession.get()).some(Boolean)
+        if (isBusy) schedule(POLL_MS)
+        else if ($chats.get().length || rowsOld) schedule(QUIET_POLL_MS)
       }
     }
   }
@@ -215,8 +311,18 @@ const liveChats = (() => {
         if (act?.(event.session_id, event.payload) !== false) schedule(delay)
       })
     const forget = id => void questions.delete(id)
+    const fail = (id, text) => {
+      forget(id)
+      endedTurns.set(id, { text: String(text || '').trim() || 'Hermes reported an error', at: Date.now() })
+    }
+    const endTurn = (id, payload) => {
+      forget(id)
+      endedTurns.set(id, null)
+      if (payload?.status === 'error') fail(id, payload.error || payload.text)
+    }
     const startTurn = id => {
       forget(id)
+      endedTurns.delete(id)
       const chat = $chats.get().find(item => item.runtimeId === id)
       if (chat) turnStarts.delete(chat.key)
     }
@@ -230,11 +336,12 @@ const liveChats = (() => {
       on('approval.settled'),
       on('request.cancel'),
       on('message.start', startTurn),
-      on('message.complete', forget),
-      on('error', forget),
+      on('message.complete', endTurn),
+      on('error', (id, payload) => (id ? fail(id, payload?.message) : false)),
       on('gateway.ready'),
       on('session.info', null, NOISY_MS),
-      on('sessions.changed', null, NOISY_MS),
+      on('sessions.changed', () => void (rowsOld = true), NOISY_MS),
+      host.state.focusedStoredSessionId.listen(markOpened),
       host.state.busyBySession.listen(() => schedule(200)),
       host.state.connectionId.listen(() => schedule(200)),
       host.state.gateway.listen(state => state === 'open' && schedule(200))
@@ -247,14 +354,21 @@ const liveChats = (() => {
     timer = 0
     again = false
     stops.splice(0).forEach(dispose => dispose())
-    for (const memory of [questions, cards, turnStarts, waitStarts, seenAgents, rowRetries, rows]) memory.clear()
+    for (const memory of [questions, cards, turnStarts, waitStarts, seenAgents, rowRetries, endedTurns, rows]) memory.clear()
     agentsAt = 0
+    rowsAt = 0
+    rowsOld = true
     $chats.set([])
   }
 
   return {
     $chats,
     isLocal,
+    // Failures survive a restart: the app keeps the unread mark, but not the reason.
+    keepIn(store) {
+      storage = store
+      failures = store.get('failures', {})
+    },
     // Returns the release function. The last release stops every listener and timer.
     use() {
       users += 1
@@ -335,7 +449,7 @@ const agentTabs = (() => {
   function needsMe(name) {
     const owner = owners.get(name)
     if (!owner || !liveChats.isLocal(owner[0])) return false
-    return liveChats.$chats.get().some(chat => chat.state === 'needs' && chat.profile === owner[1])
+    return liveChats.$chats.get().some(chat => chat.state !== 'working' && chat.profile === owner[1])
   }
 
   function drawTab(group) {
@@ -991,6 +1105,7 @@ const settleChats = (() => {
 })()
 
 // "Needs you" and "Working" at the top of each agent, so a waiting chat is never lost in the list.
+// "Needs you" also holds the chats that failed or have an unread reply, until they are opened.
 // It only shows what a chat waits for. The answer is given in the chat, on the app's own card.
 const needsYou = (() => {
   const OFF = 'data-needs-you-off'
@@ -1117,12 +1232,12 @@ const needsYou = (() => {
     if (isEmpty) return null
     // A chat that started after the last tick must not show a negative age.
     const time = Math.max(now, ...chats.map(chat => chat.since || 0))
-    const needs = chats.filter(chat => chat.state === 'needs')
+    const needs = ['needs', 'failed', 'unread'].flatMap(state => chats.filter(chat => chat.state === state))
     const working = chats.filter(chat => chat.state === 'working')
     return jsxs('div', {
       className: 'needs-you',
       children: [
-        needs.length > 0 && jsx(Group, { label: 'Needs you', chats: needs, now: time, focused, isUrgent: true }),
+        needs.length > 0 && jsx(Group, { label: 'Needs you', chats: needs, now: time, focused, isUrgent: needs[0].state !== 'unread' }),
         working.length > 0 && jsx(Group, { label: 'Working', chats: working, now: time, focused })
       ]
     })
@@ -1956,6 +2071,7 @@ export default {
   id: 'desktop-kit',
   name: 'Desktop Kit',
   register(ctx) {
+    liveChats.keepIn(ctx.storage)
     const running = new Map()
     const isOn = id => !ctx.storage.get('off', []).includes(id)
 
