@@ -17,6 +17,7 @@ import {
   SESSION_ROW_AREAS,
   SIDEBAR_NAV_AREA,
   SIDEBAR_PROFILE_GROUP_HEADER_AREA,
+  Skeleton,
   Tip,
   useChatOverlay,
   useComposerSession,
@@ -2002,14 +2003,16 @@ const limitsCard = (() => {
   }
 
   const $isFolded = atom(false)
-  const leaving = new WeakMap() // chat surface -> timer that gives the lane back
   let storage = null
 
   // Switching chats draws the card again. The lane stays for a moment, so the text does not jump.
+  // The timer sits on the element, so that a reloaded plugin can stop the timer of its old copy.
   function holdLane(surface) {
-    clearTimeout(leaving.get(surface))
+    clearTimeout(surface.limitsLaneTimer)
     surface.setAttribute(LANE, '')
-    return () => leaving.set(surface, setTimeout(() => surface.removeAttribute(LANE), LANE_LINGER_MS))
+    return () => {
+      surface.limitsLaneTimer = setTimeout(() => surface.removeAttribute(LANE), LANE_LINGER_MS)
+    }
   }
 
   // T3 Code's rules: red at 10% left, amber at 20% left or when the limit would run out before its reset.
@@ -2064,18 +2067,19 @@ const limitsCard = (() => {
       label: jsxs('span', {
         className: 'limits-card-tip-text',
         children: [
-          jsx('strong', { children: title }),
+          left === null && jsx('span', { children: 'Waiting for new numbers' }),
           ...details.map(detail => jsx('span', { children: detail }, detail)),
           hasPage && jsx('span', { children: 'Open usage limits' })
         ]
       }),
-      children: jsxs('button', {
-        type: 'button',
+      children: jsxs(hasPage ? 'button' : 'div', {
+        type: hasPage ? 'button' : undefined,
+        role: hasPage ? undefined : 'img',
         className: 'limits-card-limit',
         'aria-label': [title, ...details].join('. '),
         'data-tone': tone,
         'data-wide': label.length > 9 ? '' : undefined,
-        onClick: () => hasPage && host.navigate(usageLimits.PATH),
+        onClick: hasPage ? () => host.navigate(usageLimits.PATH) : undefined,
         children: [
           left !== null && jsx('span', { className: 'limits-card-fill', style: { width: `${left}%` } }),
           timeLeft !== undefined &&
@@ -2150,6 +2154,7 @@ const limitsCard = (() => {
     const id = chatLimits.useProvider(sessionId)
     const now = usageLimits.useNow(30000)
     const ref = useRef(null)
+    const isFolded = useValue($isFolded)
     const [isLate, setIsLate] = useState(false)
     const hasRoom = !landing && width >= MIN_CHAT_PX && document.documentElement.dataset.shell === 'portal'
     const hasPlan = chatLimits.PLANS.includes(id)
@@ -2178,7 +2183,10 @@ const limitsCard = (() => {
     return jsxs('div', {
       ref,
       className: 'limits-card-place',
-      children: [isShown && jsx(Panel, { provider, now }, 'panel')]
+      children: [
+        isShown && jsx(Panel, { provider, now }, 'panel'),
+        hasLane && !isShown && hasPlan && jsx(Skeleton, { className: 'limits-card-wait', 'data-folded': isFolded ? '' : undefined }, 'wait')
+      ]
     })
   }
 
@@ -2192,31 +2200,34 @@ const limitsCard = (() => {
   :root[data-shell='portal'] [data-chat-surface][${LANE}]:not([data-chat-landing='true']) [data-slot='aui_thread-viewport'] { padding-inline-end: var(--limits-shift); }
   :root[data-shell='portal'] [data-chat-surface][${LANE}]:not([data-chat-landing='true']) :is([data-slot='composer-dock']:not([data-popped-out]), .thread-jump-button) { left: calc(50% - var(--limits-shift) / 2); }
   .limits-card-place { position: absolute; top: 4px; right: 12px; width: 256px; }
-  .limits-card { padding: 6px; border: 1px solid var(--ui-stroke-secondary); border-radius: 12px; background: var(--portal-surface-elevated, var(--ui-bg-elevated)); color: var(--ui-text-primary); font-size: 12px; pointer-events: auto; }
+  /* The same surface as the app's panel button above it. */
+  .limits-card { padding: 4px; border: 1px solid var(--portal-stroke-control); border-radius: var(--portal-radius-floating); background: var(--portal-surface-elevated); box-shadow: var(--portal-shadow-floating); color: var(--ui-text-primary); font-size: var(--portal-type-meta-size); pointer-events: auto; }
+  .limits-card-wait { height: 82px; border-radius: var(--portal-radius-floating); }
+  .limits-card-wait[data-folded] { height: 42px; }
   .limits-card button { cursor: pointer; }
   .limits-card button:focus-visible { outline: var(--portal-focus-ring-width, 2px) solid var(--portal-focus-ring-color, var(--ui-accent)); outline-offset: -2px; }
-  .limits-card-head { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 8px; border-radius: 8px; font-size: 13px; font-weight: 500; text-align: start; }
-  .limits-card-head:hover { background: color-mix(in srgb, var(--foreground) 4%, transparent); }
+  .limits-card-head { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 8px; border-radius: var(--portal-radius-control); font-size: var(--portal-type-ui-size); font-weight: var(--portal-weight-regular); text-align: start; }
+  .limits-card-head:hover { background: var(--portal-surface-row-hover); }
   .limits-card-head > .codicon { margin-inline-start: auto; color: var(--ui-text-tertiary); }
   .limits-card-logo { flex: none; width: 16px; height: 16px; }
   .limits-card-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .limits-card-summary { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 8px; color: var(--ui-text-tertiary); font-size: 12px; font-weight: 400; }
-  .limits-card-limits { display: flex; flex-wrap: wrap; gap: 6px 8px; padding: 2px 6px 6px; }
-  .limits-card-limit { position: relative; isolation: isolate; display: flex; flex: 1 1 calc(50% - 4px); align-items: center; justify-content: space-between; gap: 4px; min-width: 0; height: 32px; padding: 0 8px; overflow: hidden; border-radius: 6px; background: color-mix(in srgb, var(--foreground) 4%, transparent); color: var(--ui-text-secondary); }
+  .limits-card-summary { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 8px; color: var(--ui-text-tertiary); font-size: var(--portal-type-meta-size); }
+  .limits-card-limits { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; }
+  .limits-card-limit { position: relative; isolation: isolate; display: flex; flex: 1 1 calc(50% - 2px); align-items: center; justify-content: space-between; gap: 4px; min-width: 0; height: 32px; padding: 0 8px; overflow: hidden; border-radius: var(--portal-radius-control); background: var(--portal-surface-control); color: var(--ui-text-secondary); }
   .limits-card-limit[data-wide] { flex-basis: 100%; }
-  .limits-card-limit:hover { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--ui-text-primary); }
+  button.limits-card-limit:hover { background: var(--portal-surface-control-hover); color: var(--ui-text-primary); }
+  .limits-card :is(.limits-card-head, .limits-card-limit) { transition: background-color var(--portal-motion-fast) var(--portal-ease), color var(--portal-motion-fast) var(--portal-ease); }
   .limits-card-fill { position: absolute; z-index: -1; inset-block: 0; inset-inline-start: 0; background: color-mix(in srgb, var(--limits-tone, var(--foreground)) var(--limits-fill, 10%), transparent); }
   .limits-card-tick { position: absolute; z-index: -1; inset-block: 0; width: 1px; border-block: 5px solid color-mix(in srgb, var(--foreground) 50%, transparent); }
   .limits-card-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .limits-card-value { display: inline-flex; flex: none; align-items: center; gap: 2px; color: var(--limits-tone, var(--ui-text-primary)); font-weight: 500; font-variant-numeric: tabular-nums; }
+  .limits-card-value { display: inline-flex; flex: none; align-items: center; gap: 2px; color: var(--limits-tone, var(--ui-text-primary)); font-weight: var(--portal-weight-medium); font-variant-numeric: tabular-nums; }
   .limits-card [data-tone] { --limits-fill: 18%; }
   .limits-card [data-tone='warning'] { --limits-tone: var(--portal-status-attention, var(--ui-status-warning)); }
   .limits-card [data-tone='error'] { --limits-tone: var(--portal-status-error-ink, var(--ui-status-warning)); }
-  .limits-card-note { padding: 0 2px; color: var(--ui-text-tertiary); line-height: 1.4; }
-  .limits-card-tip { width: max-content; max-width: 20rem; padding: 10px 12px; border: 1px solid var(--ui-stroke-secondary); border-radius: var(--portal-radius-floating, 8px); background: var(--ui-bg-elevated); box-shadow: var(--portal-shadow-floating, none); color: var(--ui-text-secondary); font-size: 12px; font-weight: 400; line-height: 1.5; }
+  .limits-card-note { padding: 0 4px 4px; color: var(--ui-text-tertiary); line-height: 1.4; }
+  .limits-card-tip { width: max-content; max-width: 20rem; padding: 10px 12px; border: 1px solid var(--portal-stroke-floating); border-radius: var(--portal-radius-floating); background: var(--portal-surface-elevated); box-shadow: var(--portal-shadow-floating); color: var(--ui-text-secondary); font-size: var(--portal-type-meta-size); font-weight: var(--portal-weight-regular); line-height: 1.5; }
   .limits-card-tip [data-slot='tooltip-arrow'] { visibility: hidden; }
   .limits-card-tip-text { display: flex; flex-direction: column; gap: 2px; }
-  .limits-card-tip-text strong { color: var(--ui-text-primary); font-weight: 500; }
   `
 
   return {
