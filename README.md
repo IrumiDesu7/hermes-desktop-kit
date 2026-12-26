@@ -1,6 +1,6 @@
 # Hermes Desktop Kit
 
-One plugin that makes the Hermes desktop app calmer. Settling chats and the limits page are inspired by [T3 Code](https://github.com/pingdotgg/t3code). The waiting chats, the approvals in view and the limits line are inspired by [refurnish](https://github.com/maria-rcks/refurnish). This is an unofficial community plugin.
+One plugin that makes the Hermes desktop app calmer. Settling chats, the limits page and the limits card are inspired by [T3 Code](https://github.com/pingdotgg/t3code). The waiting chats, the approvals in view and the limits line are inspired by [refurnish](https://github.com/maria-rcks/refurnish). This is an unofficial community plugin.
 
 | Feature | What it does |
 |---|---|
@@ -10,7 +10,8 @@ One plugin that makes the Hermes desktop app calmer. Settling chats and the limi
 | Settle chats | Moves a finished chat out of the list, into **Settled**. A new message brings it back. |
 | Last model for new chats | A new chat starts with the model and effort of the chat you have open. |
 | Usage limits | A page with the remaining limits of Claude, Codex, OpenRouter and OpenCode Go. |
-| Limits under the input | One line with the session and weekly limits of this chat's provider, and how full its context is. |
+| Limits in the top right corner | A card with the limits of this chat's provider. The mark on a bar shows how much of the time is left. The chat text moves left to make room. |
+| Limits under the input | One line that shows how full this chat's context is. In a narrow chat, where the card does not fit, it also shows the session and weekly limits. |
 
 ## Install
 
@@ -27,6 +28,7 @@ hermes plugins install IrumiDesu7/hermes-desktop-kit --enable
 - **Settle a chat:** hover over it and click the check mark. **Undo** shows for 5 seconds.
 - **Settle old chats automatically:** open **Settled** and tick **Auto-settle after 7 days**. It is off at first. Pinned chats are skipped.
 - **Agent tabs:** right-click a tab for the agent's menu. Double-click it to open the agent's permanent chat. **New chat** and Cmd+N start a chat with the selected agent.
+- **Limits in the top right corner:** hover over a bar for the reset time. Click it to open the usage limits page. Click the provider's name to fold the card. Amber means 20% left or less, or that the limit would run out before its reset. Red means 10% left or less.
 - **Limits under the input:** a value changes color at 20% left or less. Click the line to open the usage limits page.
 - **Turn one feature off:** press Cmd+K and type "Desktop Kit".
 
@@ -40,7 +42,7 @@ Press Cmd+K and run **Reopen all settled chats**. Settled chats use the app's ow
 - Agent tabs, Needs you and Keep approvals in view depend on the app's internal markup. An app update can break them. If that happens, turn the feature off.
 - Agent tabs hides the sidebar buttons for a new agent and a new group chat.
 - Settled chats may not show in the app's search.
-- Settle, Needs you and the limits line work for agents on this device, not for remote machines.
+- Settle, Needs you, the limits card and the limits line work for agents on this device, not for remote machines.
 - **Needs you** shows "Needs your input" for a password, a secret, or a question that was asked before the app was open.
 - A chat that was already running when the app opened shows no time.
 - A failure that happened while the app was closed is not listed under **Needs you**.

@@ -5,6 +5,7 @@
 import {
   atom,
   Button,
+  CHAT_OVERLAY_AREA,
   cn,
   Codicon,
   COMPOSER_AREAS,
@@ -17,6 +18,7 @@ import {
   SIDEBAR_NAV_AREA,
   SIDEBAR_PROFILE_GROUP_HEADER_AREA,
   Tip,
+  useChatOverlay,
   useComposerSession,
   useQuery,
   useQueryClient,
@@ -1879,6 +1881,12 @@ const usageLimits = (() => {
     PATH,
     QUERY_KEY,
     $hasPage,
+    Icon,
+    clamp,
+    fmtCountdown,
+    fmtResetAt,
+    paceOf,
+    useNow,
     register(ctx) {
       rest = ctx.rest
       $hasPage.set(true)
@@ -1889,15 +1897,17 @@ const usageLimits = (() => {
   }
 })()
 
-// One quiet line under the input: what is left of the plan, and how full this chat's context is.
-// It shares the data of the usage limits page. It asks again only after a turn, and only when the data is old.
-const limitsStrip = (() => {
+// Which provider each chat uses, and the limits of that provider. Shared by the card and the line below.
+// It uses the data of the usage limits page, and asks again only when that data is old.
+const chatLimits = (() => {
   const FRESH_MS = 5 * 60 * 1000 // the backend keeps its answer this long
-  const LOW = 20
   const PLANS = ['anthropic', 'openai-codex', 'opencode-go'] // providers with session and weekly limits
 
   const $providers = atom({}) // runtime session id -> provider, as last reported by the server
+  const $cards = atom({}) // runtime session id -> true while the card shows the limits of that chat
   let rest = null
+  let users = 0
+  let stops = []
 
   function remember(sessionId, provider) {
     if (!sessionId || !provider || $providers.get()[sessionId] === provider) return
@@ -1907,17 +1917,330 @@ const limitsStrip = (() => {
   // A chat that was open before this feature started has not reported its provider.
   async function readProvider(sessionId) {
     // The server answers with the default model while the agent is not built: trust it only if it matches the screen.
-    if (host.state.activeSessionId.get() !== sessionId) return
+    if (host.state.activeSessionId.get() !== sessionId || !liveChats.isLocal(host.state.connectionId.get())) return
     const options = await host.request('model.options', { session_id: sessionId })
     if (host.state.activeSessionId.get() !== sessionId || options?.model !== host.state.model.get()) return
     if (!$providers.get()[sessionId]) remember(sessionId, options.provider)
   }
+
+  function useProvider(sessionId) {
+    const provider = useValue($providers)[sessionId]
+    useEffect(() => {
+      if (!sessionId || provider) return
+      const timer = setTimeout(() => readProvider(sessionId).catch(error => console.warn('[chat-limits]', error)), 1500)
+      return () => clearTimeout(timer)
+    }, [sessionId, provider])
+    return provider
+  }
+
+  const useLimits = (enabled, options) =>
+    useQuery({ queryKey: usageLimits.QUERY_KEY, queryFn: () => rest('/limits'), enabled, staleTime: FRESH_MS, ...options })
 
   function refreshOld() {
     const query = queryClient.getQueryState(usageLimits.QUERY_KEY)
     const asked = Math.max(query?.dataUpdatedAt || 0, query?.errorUpdatedAt || 0)
     if (Date.now() - asked >= FRESH_MS) void queryClient.invalidateQueries({ queryKey: usageLimits.QUERY_KEY })
   }
+
+  function setCard(sessionId, isShown) {
+    const { [sessionId]: _, ...others } = $cards.get()
+    $cards.set(isShown ? { ...others, [sessionId]: true } : others)
+  }
+
+  return {
+    FRESH_MS,
+    PLANS,
+    $cards,
+    setCard,
+    useProvider,
+    useLimits,
+    // Returns the release function. The last release stops both listeners.
+    use(ctx) {
+      rest = ctx.rest
+      users += 1
+      if (users === 1) {
+        stops = [
+          // The limits are read on this device, so they say nothing about a chat on another machine.
+          host.onEvent('session.info', event =>
+            remember(event.session_id, liveChats.isLocal(event.connectionId) ? event.payload?.provider : 'remote')
+          ),
+          host.onEvent('message.complete', refreshOld)
+        ]
+      }
+      return () => {
+        users -= 1
+        if (users) return
+        stops.splice(0).forEach(stop => stop())
+        $providers.set({})
+      }
+    }
+  }
+})()
+
+// The limits of this chat's provider in the top right corner of the chat, like T3 Code's details card.
+// The text column moves aside for it. In a narrow chat there is no card, and the line under the input shows the limits.
+const limitsCard = (() => {
+  const LANE = 'data-limits-lane'
+  const LANE_PX = 268 // the card and its distance to the edge
+  const MIN_CHAT_PX = 940 // the lane, the app's gutters and a text column of 640
+  const LANE_LINGER_MS = 800
+  const UNKNOWN_MS = 5000
+
+  const PACE_LABEL = { ahead: 'Ahead of pace', on: 'On pace', under: 'Under pace' }
+  // Marks as drawn in T3 Code (MIT).
+  const LOGOS = {
+    anthropic: {
+      viewBox: '0 0 256 257',
+      color: '#d97757',
+      paths: ['m50.228 170.321 50.357-28.257.843-2.463-.843-1.361h-2.462l-8.426-.518-28.775-.778-24.952-1.037-24.175-1.296-6.092-1.297L0 125.796l.583-3.759 5.12-3.434 7.324.648 16.202 1.101 24.304 1.685 17.629 1.037 26.118 2.722h4.148l.583-1.685-1.426-1.037-1.101-1.037-25.147-17.045-27.22-18.017-14.258-10.37-7.713-5.25-3.888-4.925-1.685-10.758 7-7.713 9.397.649 2.398.648 9.527 7.323 20.35 15.75L94.817 91.9l3.889 3.24 1.555-1.102.195-.777-1.75-2.917-14.453-26.118-15.425-26.572-6.87-11.018-1.814-6.61c-.648-2.723-1.102-4.991-1.102-7.778l7.972-10.823L71.42 0 82.05 1.426l4.472 3.888 6.61 15.101 10.694 23.786 16.591 32.34 4.861 9.592 2.592 8.879.973 2.722h1.685v-1.556l1.36-18.211 2.528-22.36 2.463-28.776.843-8.1 4.018-9.722 7.971-5.25 6.222 2.981 5.12 7.324-.713 4.73-3.046 19.768-5.962 30.98-3.889 20.739h2.268l2.593-2.593 10.499-13.934 17.628-22.036 7.778-8.749 9.073-9.657 5.833-4.601h11.018l8.1 12.055-3.628 12.443-11.342 14.388-9.398 12.184-13.48 18.147-8.426 14.518.778 1.166 2.01-.194 30.46-6.481 16.462-2.982 19.637-3.37 8.88 4.148.971 4.213-3.5 8.62-20.998 5.184-24.628 4.926-36.682 8.685-.454.324.519.648 16.526 1.555 7.065.389h17.304l32.21 2.398 8.426 5.574 5.055 6.805-.843 5.184-12.962 6.611-17.498-4.148-40.83-9.721-14-3.5h-1.944v1.167l11.666 11.406 21.387 19.314 26.767 24.887 1.36 6.157-3.434 4.86-3.63-.518-23.526-17.693-9.073-7.972-20.545-17.304h-1.36v1.814l4.73 6.935 25.017 37.59 1.296 11.536-1.814 3.76-6.481 2.268-7.13-1.297-14.647-20.544-15.1-23.138-12.185-20.739-1.49.843-7.194 77.448-3.37 3.953-7.778 2.981-6.48-4.925-3.436-7.972 3.435-15.749 4.148-20.544 3.37-16.333 3.046-20.285 1.815-6.74-.13-.454-1.49.194-15.295 20.999-23.267 31.433-18.406 19.702-4.407 1.75-7.648-3.954.713-7.064 4.277-6.286 25.47-32.405 15.36-20.092 9.917-11.6-.065-1.686h-.583L44.07 198.125l-12.055 1.555-5.185-4.86.648-7.972 2.463-2.593 20.35-13.999-.064.065Z']
+    },
+    'openai-codex': {
+      viewBox: '100 100 411 411',
+      paths: ['M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z']
+    },
+    'opencode-go': { viewBox: '0 0 32 40', paths: ['M24 8H8V32H24V8ZM32 40H0V0H32V40Z'] }
+  }
+
+  const $isFolded = atom(false)
+  const leaving = new WeakMap() // chat surface -> timer that gives the lane back
+  let storage = null
+
+  // Switching chats draws the card again. The lane stays for a moment, so the text does not jump.
+  function holdLane(surface) {
+    clearTimeout(leaving.get(surface))
+    surface.setAttribute(LANE, '')
+    return () => leaving.set(surface, setTimeout(() => surface.removeAttribute(LANE), LANE_LINGER_MS))
+  }
+
+  // T3 Code's rules: red at 10% left, amber at 20% left or when the limit would run out before its reset.
+  function readLimit(win, now) {
+    const resetMs = win.resets_at ? Date.parse(win.resets_at) - now : null
+    // After its reset time the old number is wrong, and the new one is not known yet.
+    if (typeof win.used_percent !== 'number' || (resetMs !== null && resetMs <= 0)) return { left: null }
+    const used = usageLimits.clamp(win.used_percent)
+    const left = Math.round(100 - used)
+    if (!win.window_mins || resetMs === null) return { left, resetMs, tone: toneOf(left, false) }
+    const share = usageLimits.clamp((resetMs / (win.window_mins * 60000)) * 100)
+    const timeLeft = Math.round(share)
+    const pace = usageLimits.paceOf(used, 100 - share)
+    const isAhead = pace === 'ahead' && left > 0 && left < timeLeft && timeLeft < 100
+    return { left, resetMs, timeLeft, pace, isAhead, tone: toneOf(left, isAhead) }
+  }
+
+  function toneOf(left, isAhead) {
+    if (left <= 10) return 'error'
+    return left <= 20 || isAhead ? 'warning' : undefined
+  }
+
+  const labelOf = win => win.label.replace(/^Go · /, '')
+
+  function Logo({ provider }) {
+    const logo = LOGOS[provider]
+    return jsx('svg', {
+      className: 'limits-card-logo',
+      viewBox: logo.viewBox,
+      fill: logo.color || 'currentColor',
+      fillRule: 'evenodd',
+      'aria-hidden': true,
+      children: logo.paths.map(d => jsx('path', { d }, d))
+    })
+  }
+
+  function Limit({ win, now, hasPage }) {
+    const { left, resetMs, timeLeft, pace, isAhead, tone } = readLimit(win, now)
+    const label = labelOf(win)
+    const title = left === null ? `${label}: waiting for new numbers` : `${label}: ${left}% left`
+    const details = [
+      pace && `${PACE_LABEL[pace]} · ${timeLeft}% of the window left`,
+      resetMs > 0 && `Resets in ${usageLimits.fmtCountdown(resetMs)} · ${usageLimits.fmtResetAt(win.resets_at, now)}`
+    ].filter(Boolean)
+
+    return jsx(Tip, {
+      className: 'limits-card-tip',
+      side: 'bottom',
+      align: 'end',
+      sideOffset: 14,
+      boundary: 'viewport',
+      label: jsxs('span', {
+        className: 'limits-card-tip-text',
+        children: [
+          jsx('strong', { children: title }),
+          ...details.map(detail => jsx('span', { children: detail }, detail)),
+          hasPage && jsx('span', { children: 'Open usage limits' })
+        ]
+      }),
+      children: jsxs('button', {
+        type: 'button',
+        className: 'limits-card-limit',
+        'aria-label': [title, ...details].join('. '),
+        'data-tone': tone,
+        'data-wide': label.length > 9 ? '' : undefined,
+        onClick: () => hasPage && host.navigate(usageLimits.PATH),
+        children: [
+          left !== null && jsx('span', { className: 'limits-card-fill', style: { width: `${left}%` } }),
+          timeLeft !== undefined &&
+            jsx('span', {
+              className: 'limits-card-tick',
+              style: { insetInlineStart: `clamp(3px, ${timeLeft}%, calc(100% - 4px))` }
+            }),
+          jsx('span', { className: 'limits-card-label', children: label }),
+          jsxs('span', {
+            className: 'limits-card-value',
+            children: [
+              isAhead && jsx(usageLimits.Icon, { name: 'trendingUp', size: 12 }),
+              left === null ? '–' : `${left}%`
+            ]
+          })
+        ]
+      })
+    })
+  }
+
+  function Panel({ provider, now }) {
+    const isFolded = useValue($isFolded)
+    const hasPage = useValue(usageLimits.$hasPage)
+    const main = provider.windows.find(win => labelOf(win) === 'Weekly') || provider.windows[0]
+    const left = main ? readLimit(main, now) : null
+    const fold = () => {
+      $isFolded.set(!isFolded)
+      storage.set('limits-card-folded', !isFolded)
+    }
+
+    return jsxs('section', {
+      className: 'limits-card',
+      'aria-label': 'Usage limits',
+      children: [
+        jsxs('button', {
+          type: 'button',
+          className: 'limits-card-head',
+          'aria-expanded': !isFolded,
+          onClick: fold,
+          children: [
+            jsx(Logo, { provider: provider.id }),
+            jsx('span', { className: 'limits-card-name', children: provider.label }),
+            isFolded &&
+              main &&
+              jsxs('span', {
+                className: 'limits-card-summary',
+                children: [
+                  labelOf(main),
+                  jsx('span', {
+                    className: 'limits-card-value',
+                    'data-tone': left.tone,
+                    children: left.left === null ? '–' : `${left.left}%`
+                  })
+                ]
+              }),
+            jsx(Codicon, { name: isFolded ? 'chevron-right' : 'chevron-down' })
+          ]
+        }),
+        !isFolded &&
+          jsx('div', {
+            className: 'limits-card-limits',
+            children: provider.windows.length
+              ? provider.windows.map(win => jsx(Limit, { win, now, hasPage }, win.id))
+              : jsx('span', { className: 'limits-card-note', children: provider.reason || 'Limits are not available.' })
+          })
+      ]
+    })
+  }
+
+  function Card() {
+    const { sessionId, landing, width } = useChatOverlay()
+    const id = chatLimits.useProvider(sessionId)
+    const now = usageLimits.useNow(30000)
+    const ref = useRef(null)
+    const [isLate, setIsLate] = useState(false)
+    const hasRoom = !landing && width >= MIN_CHAT_PX && document.documentElement.dataset.shell === 'portal'
+    const hasPlan = chatLimits.PLANS.includes(id)
+    const { data } = chatLimits.useLimits(hasRoom && hasPlan, { refetchInterval: chatLimits.FRESH_MS })
+    const provider = hasPlan ? data?.providers?.find(item => item.id === id) : null
+    const isShown = hasRoom && Boolean(provider)
+    // Keep the place while the answer is on its way, but not for a chat that never gets one.
+    const isWaiting = !isLate && (!id || (hasPlan && !data))
+    const hasLane = hasRoom && (isShown || isWaiting)
+
+    useEffect(() => {
+      setIsLate(false)
+      const timer = setTimeout(() => setIsLate(true), UNKNOWN_MS)
+      return () => clearTimeout(timer)
+    }, [sessionId, id])
+    useLayoutEffect(() => {
+      const surface = ref.current?.closest('[data-chat-surface]')
+      if (surface && hasLane) return holdLane(surface)
+    }, [hasLane])
+    useLayoutEffect(() => {
+      if (!isShown || !provider.windows.length) return
+      chatLimits.setCard(sessionId, true)
+      return () => chatLimits.setCard(sessionId, false)
+    }, [sessionId, isShown, provider?.windows.length])
+
+    return jsxs('div', {
+      ref,
+      className: 'limits-card-place',
+      children: [isShown && jsx(Panel, { provider, now }, 'panel')]
+    })
+  }
+
+  // The app centers the text and the input in the chat. The shift moves both left, only as far as the card needs.
+  const CSS = `
+  :root[data-shell='portal'] [data-chat-surface][${LANE}]:not([data-chat-landing='true']) {
+    --limits-lane: ${LANE_PX}px;
+    --portal-conversation-column: min(var(--portal-conversation-width), 100cqw - var(--limits-lane) - 2 * var(--portal-conversation-gutter));
+    --limits-shift: clamp(0px, var(--portal-conversation-column) + 2 * var(--limits-lane) + 2 * var(--portal-conversation-gutter) - 100cqw, var(--limits-lane));
+  }
+  :root[data-shell='portal'] [data-chat-surface][${LANE}]:not([data-chat-landing='true']) [data-slot='aui_thread-viewport'] { padding-inline-end: var(--limits-shift); }
+  :root[data-shell='portal'] [data-chat-surface][${LANE}]:not([data-chat-landing='true']) :is([data-slot='composer-dock']:not([data-popped-out]), .thread-jump-button) { left: calc(50% - var(--limits-shift) / 2); }
+  .limits-card-place { position: absolute; top: 4px; right: 12px; width: 256px; }
+  .limits-card { padding: 6px; border: 1px solid var(--ui-stroke-secondary); border-radius: 12px; background: var(--portal-surface-elevated, var(--ui-bg-elevated)); color: var(--ui-text-primary); font-size: 12px; pointer-events: auto; }
+  .limits-card button { cursor: pointer; }
+  .limits-card button:focus-visible { outline: var(--portal-focus-ring-width, 2px) solid var(--portal-focus-ring-color, var(--ui-accent)); outline-offset: -2px; }
+  .limits-card-head { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 8px; border-radius: 8px; font-size: 13px; font-weight: 500; text-align: start; }
+  .limits-card-head:hover { background: color-mix(in srgb, var(--foreground) 4%, transparent); }
+  .limits-card-head > .codicon { margin-inline-start: auto; color: var(--ui-text-tertiary); }
+  .limits-card-logo { flex: none; width: 16px; height: 16px; }
+  .limits-card-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .limits-card-summary { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 8px; color: var(--ui-text-tertiary); font-size: 12px; font-weight: 400; }
+  .limits-card-limits { display: flex; flex-wrap: wrap; gap: 6px 8px; padding: 2px 6px 6px; }
+  .limits-card-limit { position: relative; isolation: isolate; display: flex; flex: 1 1 calc(50% - 4px); align-items: center; justify-content: space-between; gap: 4px; min-width: 0; height: 32px; padding: 0 8px; overflow: hidden; border-radius: 6px; background: color-mix(in srgb, var(--foreground) 4%, transparent); color: var(--ui-text-secondary); }
+  .limits-card-limit[data-wide] { flex-basis: 100%; }
+  .limits-card-limit:hover { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--ui-text-primary); }
+  .limits-card-fill { position: absolute; z-index: -1; inset-block: 0; inset-inline-start: 0; background: color-mix(in srgb, var(--limits-tone, var(--foreground)) var(--limits-fill, 10%), transparent); }
+  .limits-card-tick { position: absolute; z-index: -1; inset-block: 0; width: 1px; border-block: 5px solid color-mix(in srgb, var(--foreground) 50%, transparent); }
+  .limits-card-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .limits-card-value { display: inline-flex; flex: none; align-items: center; gap: 2px; color: var(--limits-tone, var(--ui-text-primary)); font-weight: 500; font-variant-numeric: tabular-nums; }
+  .limits-card [data-tone] { --limits-fill: 18%; }
+  .limits-card [data-tone='warning'] { --limits-tone: var(--portal-status-attention, var(--ui-status-warning)); }
+  .limits-card [data-tone='error'] { --limits-tone: var(--portal-status-error-ink, var(--ui-status-warning)); }
+  .limits-card-note { padding: 0 2px; color: var(--ui-text-tertiary); line-height: 1.4; }
+  .limits-card-tip { width: max-content; max-width: 20rem; padding: 10px 12px; border: 1px solid var(--ui-stroke-secondary); border-radius: var(--portal-radius-floating, 8px); background: var(--ui-bg-elevated); box-shadow: var(--portal-shadow-floating, none); color: var(--ui-text-secondary); font-size: 12px; font-weight: 400; line-height: 1.5; }
+  .limits-card-tip [data-slot='tooltip-arrow'] { visibility: hidden; }
+  .limits-card-tip-text { display: flex; flex-direction: column; gap: 2px; }
+  .limits-card-tip-text strong { color: var(--ui-text-primary); font-weight: 500; }
+  `
+
+  return {
+    register(ctx) {
+      storage = ctx.storage
+      $isFolded.set(storage.get('limits-card-folded', false))
+      const style = document.createElement('style')
+      style.textContent = CSS
+      document.head.append(style)
+      ctx.register({ id: 'limits-card', area: CHAT_OVERLAY_AREA, render: () => jsx(Card, {}) })
+      const release = chatLimits.use(ctx)
+
+      ctx.onDispose?.(() => {
+        release()
+        style.remove()
+      })
+    }
+  }
+})()
+
+// One quiet line under the input: what is left of the plan, and how full this chat's context is.
+// While the card shows the limits, only the context stays here.
+const limitsStrip = (() => {
+  const LOW = 20
 
   function limitParts(data, provider) {
     const windows = data?.providers?.find(item => item.id === provider)?.windows || []
@@ -1950,24 +2273,15 @@ const limitsStrip = (() => {
     const sessionId = useValue(host.state.focusedSessionId)
     const owner = useValue(host.state.focusedSessionOwner)
     const usage = useValue(host.state.focusedUsage)
-    const provider = useValue($providers)[sessionId]
+    const provider = chatLimits.useProvider(sessionId)
+    const hasCard = useValue(chatLimits.$cards)[sessionId]
     const hasPage = useValue(usageLimits.$hasPage)
     // The limits are read on this device, so they say nothing about an agent on another machine.
-    const hasPlan = PLANS.includes(provider) && liveChats.isLocal(owner?.connectionId)
-    const { data } = useQuery({
-      queryKey: usageLimits.QUERY_KEY,
-      queryFn: () => rest('/limits'),
-      enabled: hasPlan,
-      staleTime: FRESH_MS
-    })
+    const hasPlan = chatLimits.PLANS.includes(provider) && liveChats.isLocal(owner?.connectionId)
+    const { data } = chatLimits.useLimits(hasPlan)
 
-    useEffect(() => {
-      if (provider) return
-      const timer = setTimeout(() => readProvider(sessionId).catch(error => console.warn('[limits-strip]', error)), 1500)
-      return () => clearTimeout(timer)
-    }, [sessionId, provider])
-
-    const parts = [...(hasPlan ? limitParts(data, provider) : []), ...contextPart(usage)]
+    const limits = hasPlan && !hasCard ? limitParts(data, provider) : []
+    const parts = [...limits, ...contextPart(usage)]
     if (!parts.length) return null
     const children = parts.map((part, index) =>
       jsxs(
@@ -1978,7 +2292,7 @@ const limitsStrip = (() => {
         part.text
       )
     )
-    if (!hasPage) return jsx('div', { className: 'limits-strip', children })
+    if (!hasPage || !limits.length) return jsx('div', { className: 'limits-strip', children })
     return jsx(Tip, {
       label: 'Open usage limits',
       children: jsx('button', {
@@ -2027,18 +2341,14 @@ const limitsStrip = (() => {
 
   return {
     register(ctx) {
-      rest = ctx.rest
       const style = document.createElement('style')
       style.textContent = CSS
       document.head.append(style)
       ctx.register({ id: 'limits-strip', area: COMPOSER_AREAS.underside, render: () => jsx(Strip, {}) })
-      const stopInfo = host.onEvent('session.info', event => remember(event.session_id, event.payload?.provider))
-      const stopTurn = host.onEvent('message.complete', refreshOld)
+      const release = chatLimits.use(ctx)
 
       ctx.onDispose?.(() => {
-        stopInfo()
-        stopTurn()
-        $providers.set({})
+        release()
         style.remove()
       })
     }
@@ -2052,6 +2362,7 @@ const FEATURES = [
   { id: 'settle-chats', label: 'Settle chats', feature: settleChats },
   { id: 'carry-model', label: 'New chats keep the last model', feature: carryModel },
   { id: 'usage-limits', label: 'Usage limits', feature: usageLimits },
+  { id: 'limits-card', label: 'Limits in the top right corner', feature: limitsCard },
   { id: 'limits-strip', label: 'Limits under the input', feature: limitsStrip }
 ]
 
